@@ -1,20 +1,21 @@
-import ICAL from "ical.js";
 import { DateTime } from "luxon";
-import { useTranslation } from "next-i18next";
+import { parseString } from "cal-parser";
 import { useEffect } from "react";
+import { useTranslation } from "next-i18next";
+import { RRule } from "rrule";
 
-import Error from "../../../components/services/widget/error";
 import useWidgetAPI from "../../../utils/proxy/use-widget-api";
+import Error from "../../../components/services/widget/error";
 
+// https://gist.github.com/jlevy/c246006675becc446360a798e2b2d781
 function simpleHash(str) {
+  /* eslint-disable no-plusplus, no-bitwise */
   let hash = 0;
-  const prime = 31;
-
   for (let i = 0; i < str.length; i++) {
-    hash = (hash * prime + str.charCodeAt(i)) % 2_147_483_647;
+    hash = ((hash << 5) - hash + str.charCodeAt(i)) | 0;
   }
-
-  return Math.abs(hash).toString(36);
+  return (hash >>> 0).toString(36);
+  /* eslint-disable no-plusplus, no-bitwise */
 }
 
 export default function Integration({ config, params, setEvents, hideErrors, timezone }) {
@@ -24,50 +25,11 @@ export default function Integration({ config, params, setEvents, hideErrors, tim
   });
 
   useEffect(() => {
-    const { showName = false } = config?.params || {};
-    let events = [];
+    let parsedIcal;
 
     if (!icalError && icalData && !icalData.error) {
-      if (!icalData.data) {
-        icalData.error = { message: `'${config.name}': ${t("calendar.errorWhenLoadingData")}` };
-        return;
-      }
-
-      const jCal = ICAL.parse(icalData.data);
-      const vCalendar = new ICAL.Component(jCal);
-
-      const buildEvent = (event, type) => {
-        return {
-          id: event.getFirstPropertyValue("uid"),
-          type,
-          title: event.getFirstPropertyValue("summary"),
-          rrule: event.getFirstPropertyValue("rrule"),
-          dtstart:
-            event.getFirstPropertyValue("dtstart") ||
-            event.getFirstPropertyValue("due") ||
-            event.getFirstPropertyValue("completed") ||
-            ICAL.Time.now(), // handles events without a date
-          dtend:
-            event.getFirstPropertyValue("dtend") ||
-            event.getFirstPropertyValue("due") ||
-            event.getFirstPropertyValue("completed") ||
-            ICAL.Time.now(), // handles events without a date
-          location: event.getFirstPropertyValue("location"),
-          status: event.getFirstPropertyValue("status"),
-          url: event.getFirstPropertyValue("url"),
-        };
-      };
-
-      const getEvents = () => {
-        const vEvents = vCalendar.getAllSubcomponents("vevent").map((event) => buildEvent(event, "vevent"));
-
-        const vTodos = vCalendar.getAllSubcomponents("vtodo").map((todo) => buildEvent(todo, "vtodo"));
-
-        return [...vEvents, ...vTodos];
-      };
-
-      events = getEvents();
-      if (events.length === 0) {
+      parsedIcal = parseString(icalData.data);
+      if (parsedIcal.events.length === 0) {
         icalData.error = { message: `'${config.name}': ${t("calendar.noEventsFound")}` };
       }
     }
@@ -75,68 +37,67 @@ export default function Integration({ config, params, setEvents, hideErrors, tim
     const startDate = DateTime.fromISO(params.start);
     const endDate = DateTime.fromISO(params.end);
 
-    if (icalError || events.length === 0 || !startDate.isValid || !endDate.isValid) {
+    if (icalError || !parsedIcal || !startDate.isValid || !endDate.isValid) {
       return;
     }
 
-    const rangeStart = ICAL.Time.fromJSDate(startDate.toJSDate());
-    const rangeEnd = ICAL.Time.fromJSDate(endDate.toJSDate());
+    const eventsToAdd = {};
+    const events = parsedIcal?.getEventsBetweenDates(startDate.toJSDate(), endDate.toJSDate());
+    const now = timezone ? DateTime.now().setZone(timezone) : DateTime.now();
 
-    const getOcurrencesFromRange = (event) => {
-      if (!event.rrule) {
-        if (event.dtstart.compare(rangeStart) >= 0 && event.dtend.compare(rangeEnd) <= 0) {
-          return [event.dtstart];
-        }
-
-        return [];
+    events?.forEach((event) => {
+      let title = `${event?.summary?.value}`;
+      if (config?.params?.showName) {
+        title = `${config.name}: ${title}`;
       }
+      
+      // FIX: The eventToAdd function is simplified to handle one day at a time.
+      const eventToAdd = (date, i, type) => {
+        const eventDate = timezone ? DateTime.fromJSDate(date, { zone: timezone }) : DateTime.fromJSDate(date);
+        
+        // FIX: The hash is now more stable and unique per occurrence.
+        // It uses the event's UID (if available) and the specific occurrence date.
+        const hash = simpleHash(`${event?.uid?.value ?? title}${date.toISOString()}${i}${type}`);
 
-      const iterator = event.rrule.iterator(event.dtstart);
+        // FIX: Check if the event is all-day. cal-parser provides the `isDate` property for this.
+        const isAllDay = event.dtstart.isDate;
 
-      const occurrences = [];
-      for (let next = iterator.next(); next && next.compare(rangeEnd) < 0; next = iterator.next()) {
-        if (next.compare(rangeStart) < 0) {
-          continue;
-        }
-
-        occurrences.push(next.clone());
-      }
-
-      return occurrences;
-    };
-
-    const eventsToAdd = [];
-    events.forEach((event, index) => {
-      const occurrences = getOcurrencesFromRange(event);
-
-      occurrences.forEach((icalDate) => {
-        const date = icalDate.toJSDate();
-
-        const hash = simpleHash(`${event.id}-${event.title}-${index}-${date.toString()}`);
-
-        let title = event.title;
-        if (showName) {
-          title = `${config.name}: ${title}`;
-        }
-
-        const getIsCompleted = () => {
-          if (event.type === "vtodo") {
-            return event.status === "COMPLETED";
-          }
-
-          return DateTime.fromJSDate(date) < DateTime.now();
-        };
+        // FIX: Improved `isCompleted` logic.
+        // For all-day events, it's completed only if the entire day has passed.
+        // For timed events, it's completed if the end time has passed.
+        const eventEndDate = DateTime.fromJSDate(event.dtend.value, { zone: timezone });
+        const isCompleted = isAllDay ? eventDate.endOf('day') < now : eventEndDate < now;
 
         eventsToAdd[hash] = {
           title,
-          date: DateTime.fromJSDate(date),
+          date: eventDate,
+          allDay: isAllDay, // CHANGE: Add an `allDay` property for better rendering control.
           color: config?.color ?? "zinc",
-          isCompleted: getIsCompleted(),
-          additional: event.location,
+          isCompleted,
+          additional: event.location?.value,
           type: "ical",
-          url: event.url,
         };
-      });
+      };
+
+      const recurrenceOptions = event?.recurrenceRule?.origOptions;
+      if (recurrenceOptions && Object.keys(recurrenceOptions).length !== 0) {
+        try {
+          // Add DTSTART to the recurrence options as it's the anchor point.
+          recurrenceOptions.dtstart = event.dtstart.value;
+          const rule = new RRule(recurrenceOptions);
+          const recurringEvents = rule.between(startDate.toJSDate(), endDate.toJSDate());
+
+          recurringEvents.forEach((date, i) => eventToAdd(date, i, "recurring"));
+          return; // Continue to the next event
+        } catch (e) {
+          // eslint-disable-next-line no-console
+          console.error("Unable to parse recurring events from iCal: %s", e);
+        }
+      }
+
+      // FIX: This part now works correctly for both single and multi-day events
+      // because the buggy inner loop in `eventToAdd` has been removed.
+      event.matchingDates.forEach((date, i) => eventToAdd(date, i, "single"));
     });
 
     setEvents((prevEvents) => ({ ...prevEvents, ...eventsToAdd }));
